@@ -97,6 +97,9 @@ const CFG={confirmHits:5,graceMs:2500,presentMs:900,proxDist:.22,proxDelay:700,a
 // MediaPipe sources. To work offline / self-host, copy the package and model into ./mediapipe/ and change these two lines.
 const MP_BASE='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
 const MODEL_URL='https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite';
+// Source order: ./mediapipe (self-hosted, see setup-mediapipe.sh) -> jsDelivr -> unpkg. The first one that works is used.
+const MP_SOURCES=[{name:'local',base:'./mediapipe',model:'./mediapipe/efficientdet_lite0.tflite'},
+  {name:'jsDelivr',base:MP_BASE,model:MODEL_URL},{name:'unpkg',base:'https://unpkg.com/@mediapipe/tasks-vision@0.10.14',model:MODEL_URL}];
 const LOW=(navigator.hardwareConcurrency||4)<=4||Math.min(screen.width,screen.height)<700; // weaker devices: fewer particles, lower pixel ratio
 const VOL={master:.9,music:.5,fx:.32}; // audio levels: edit here (or use [ ] and M while testing)
 const PAL=[
@@ -280,7 +283,7 @@ if(/debug/.test(location.search))$('dbg').classList.add('on');
 const CAMTXT={init:'iniciando…',active:'activa',none:'no se detectó ninguna cámara',denied:'permiso denegado. Permite el acceso a la cámara en el navegador.',
   interrupted:'conexión interrumpida. Reintentando…',unsupported:'este navegador no es compatible.',model:'cargando modelo de detección…',error:'detección no disponible.'};
 const CAM={state:'',det:null,tracks:[],dets:[],nid:1,lastT:-1,err:'',stream:null,live:false,ok:false,mirror:true,asp:1.333,facing:'user',devId:null,curId:null,
-  every:100,avg:0,stall:0,rt:0,loading:false,nextModel:0,looping:false,frames:0,infer:0,lib:'pendiente',mdl:'pendiente',muteT:0,assignedOnce:0};
+  every:100,avg:0,stall:0,rt:0,loading:false,nextModel:0,looping:false,frames:0,infer:0,lib:'pendiente',mdl:'pendiente',wasm:'pendiente',csp:[],src:'',runErr:'',muteT:0,assignedOnce:0};
 const video=$('vid');video.setAttribute('playsinline','');video.muted=true;
 if(/cam=(rear|back|trasera)/.test(location.search))CAM.facing='environment';
 function camState(st,detail){
@@ -318,16 +321,39 @@ async function connect(){
   try{await openStream()}catch(e){return camFail(e)}
   if(!CAM.det)loadModel();
 }
+async function probe(url){ // is the file reachable (network, CORS, CSP, 404)?
+  try{const r=await fetch(url,{method:'HEAD',cache:'no-store'});return r.ok?'ok':'HTTP '+r.status}
+  catch(e){return 'bloqueado o sin red ('+(e.message||e)+')'}
+}
+addEventListener('securitypolicyviolation',e=>{CAM.csp.push(e.violatedDirective+' → '+e.blockedURI);console.error('[Lucecita] CSP bloqueó',e.violatedDirective,e.blockedURI)});
 async function loadModel(){
-  if(CAM.loading)return;CAM.loading=true;camState('model');
-  try{
-    CAM.lib='cargando…';const v=await import(MP_BASE+'/vision_bundle.mjs');CAM.lib='ok';
-    CAM.mdl='cargando…';const fs=await v.FilesetResolver.forVisionTasks(MP_BASE+'/wasm');
-    CAM.det=await v.ObjectDetector.createFromOptions(fs,{baseOptions:{modelAssetPath:MODEL_URL},
-      scoreThreshold:CFG.minScore,categoryAllowlist:['person'],runningMode:'VIDEO',maxResults:8});   // CPU delegate: most compatible
-    CAM.mdl='ok';camState('init','(detección lista, esperando fotogramas)');
-  }catch(e){const m=String(e&&e.message||e);if(CAM.lib!=='ok')CAM.lib='error: '+m;else CAM.mdl='error: '+m;CAM.err=m;
-    camState('error','('+(CAM.lib==='ok'?'modelo':'biblioteca')+')');CAM.nextModel=performance.now()+15000}
+  if(CAM.loading)return;CAM.loading=true;camState('model');CAM.csp.length=0;const fails=[];
+  for(const src of MP_SOURCES){
+    CAM.src=src.name;CAM.lib='pendiente';CAM.wasm='pendiente';CAM.mdl='pendiente';let step='wasm';
+    try{
+      CAM.wasm='comprobando acceso…';const pw=await probe(src.base+'/wasm/vision_wasm_internal.wasm');
+      if(pw!=='ok')throw new Error('archivo WASM no accesible: '+pw);
+      CAM.wasm='accesible';step='lib';CAM.lib='cargando…';
+      const v=await import(src.base+'/vision_bundle.mjs');CAM.lib='cargada';
+      step='model';CAM.mdl='descargando…';const r=await fetch(src.model);
+      if(!r.ok)throw new Error('modelo: HTTP '+r.status+' ('+src.model+')');
+      const buf=new Uint8Array(await r.arrayBuffer());
+      if(buf.length<100000)throw new Error('modelo inválido ('+buf.length+' bytes; ¿página de error en lugar del archivo?)');
+      CAM.mdl='descargado ('+Math.round(buf.length/1024)+' KB)';
+      step='init';CAM.wasm='inicializando…';
+      const fs=await v.FilesetResolver.forVisionTasks(src.base+'/wasm');
+      CAM.det=await v.ObjectDetector.createFromOptions(fs,{baseOptions:{modelAssetBuffer:buf},
+        scoreThreshold:CFG.minScore,categoryAllowlist:['person'],runningMode:'VIDEO',maxResults:8});   // CPU delegate: most compatible
+      CAM.wasm='inicializado';CAM.mdl='cargado';CAM.err='';console.info('[Lucecita] MediaPipe listo desde',src.name);
+      camState('init','(detección lista, esperando fotogramas)');break;
+    }catch(e){
+      const m=String(e&&e.message||e);console.error('[Lucecita] fallo en '+src.name+' (paso '+step+')',e);
+      if(step==='wasm')CAM.wasm='error: '+m;else if(step==='lib')CAM.lib='error: '+m;else if(step==='model')CAM.mdl='error: '+m;
+      else{CAM.wasm='error al inicializar: '+m;CAM.mdl='descargado, no se pudo inicializar'}
+      fails.push(src.name+' ['+step+']: '+m);
+    }
+  }
+  if(!CAM.det){CAM.err=fails.join(' | ');camState('error','(paso: '+(fails.length?fails[fails.length-1].split('[')[1].split(']')[0]:'?')+')');CAM.nextModel=performance.now()+15000}
   CAM.loading=false;
 }
 function startCamera(){
@@ -357,7 +383,7 @@ function detectLoop(){
       CAM.dets=r.detections.map(d=>{const b=d.boundingBox;return{x:(b.originX+b.width/2)/W0,y:(b.originY+b.height/2)/H0,w:b.width/W0,h:b.height/H0}});
       const dm=performance.now()-now;CAM.avg=CAM.avg?CAM.avg*.8+dm*.2:dm;CAM.every=Math.min(500,Math.max(CFG.detectMs,CAM.avg*1.5));
       if(!CAM.ok){CAM.ok=true;camState('active')}                      // active only after a real inference succeeded
-      trackStep(CAM.dets,now);updateProx(now)}catch(e){CAM.err='detección: '+String(e&&e.message||e)}
+      trackStep(CAM.dets,now);updateProx(now)}catch(e){CAM.err='detección: '+String(e&&e.message||e);CAM.runErr=CAM.err;console.error('[Lucecita] detección',e)}
   }
   if(!CAM.det&&CAM.live&&!CAM.loading&&now>CAM.nextModel)loadModel();
   setTimeout(detectLoop,CAM.every);
@@ -419,13 +445,14 @@ function drawDebug(){
   CAM.dets.forEach(d=>c.strokeRect((d.x-d.w/2)*cw,(d.y-d.h/2)*ch,d.w*cw,d.h*ch));
   const prox=[...links.values()].filter(l=>l.prox).map(l=>l.a.nombre+'↔'+l.b.nombre).join(', ')||'—';
   const ready=CAM.tracks.filter(t=>t.state==='ready').length,lights=session.filter(p=>p.vis>.5).length;
+  const cam=CAM.live?'Lista':'Error/sin cámara: '+(CAMTXT[CAM.state]||'—');
+  const vid=CAM.live?(CAM.frames>0?'Recibiendo fotogramas ('+(video.videoWidth||0)+'x'+(video.videoHeight||0)+', '+CAM.frames+')':'Sin fotogramas todavía'):'Error';
   $('dbgtxt').textContent=
-   '1 Cámara: '+(CAM.live?'flujo recibido '+(video.videoWidth||0)+'x'+(video.videoHeight||0)+', fotogramas '+CAM.frames:(CAMTXT[CAM.state]||'—'))+
-   '\n2 Biblioteca: '+CAM.lib+'\n3 Modelo: '+CAM.mdl+'\n4 Detección: '+(CAM.infer?'corriendo ('+CAM.infer+' pasadas, '+Math.round(CAM.avg)+' ms, cada '+Math.round(CAM.every)+' ms)':'sin pasadas aún')+
-   '\nEstado: '+(CAMTXT[CAM.state]||'—')+(CAM.dets.length?' · cuerpo humano detectado':'')+(CAM.err?'\nError: '+CAM.err:'')+
-   '\nCuerpos ahora: '+CAM.dets.length+' (seguidos '+CAM.tracks.length+', sin registro '+ready+')'+
-   '\nRegistros en espera: '+queue.length+'\nAsignados: '+session.length+' · Luces generadas: '+lights+
-   '\nCercanía: '+prox+(LOW?'\nModo ligero':'');
+   'Cámara: '+cam+'\nFlujo de vídeo: '+vid+'\nBiblioteca MediaPipe: '+CAM.lib+'\nWASM: '+CAM.wasm+'\nModelo: '+CAM.mdl+(CAM.src?' (fuente '+CAM.src+')':'')+
+   '\nDetección de cuerpos: '+(CAM.infer?'En ejecución ('+CAM.infer+' pasadas, '+Math.round(CAM.avg)+' ms)':CAM.runErr?'Error: '+CAM.runErr:'Sin pasadas aún')+
+   '\nCuerpos detectados ahora: '+CAM.dets.length+' (seguidos '+CAM.tracks.length+', sin registro '+ready+')'+
+   '\nRegistros en espera: '+queue.length+' · Asignados: '+session.length+' · Luces: '+lights+
+   (CAM.csp.length?'\nBloqueos CSP: '+CAM.csp.slice(0,3).join(' ; '):'')+(CAM.err?'\nError: '+CAM.err:'')+'\nCercanía: '+prox;
 }
 
 // ---------- Canvas ----------
