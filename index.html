@@ -54,13 +54,13 @@ button:focus-visible{outline:3px solid var(--cream);outline-offset:3px}
 .slot{padding:6px 16px 16px;border:1px solid rgba(169,154,216,.25);border-radius:20px}
 .slot .who{margin:12px 0 0}
 #camstat{margin-top:18px;font-size:12px;color:var(--lav);opacity:.8}
-#dbg{position:fixed;left:10px;top:10px;z-index:9;width:260px;padding:8px;border-radius:10px;background:rgba(10,6,20,.88);
+#lc-debug{position:fixed;left:10px;top:10px;z-index:9;width:260px;padding:8px;border-radius:10px;background:rgba(10,6,20,.88);
  font:12px/1.4 var(--sans);color:var(--cream);opacity:0;pointer-events:none;border:1px solid rgba(217,174,88,.4)}
-#dbg.on{opacity:1}
-#dbg .vw{position:relative;width:240px;height:180px;background:#000}
-#dbg video,#dbg canvas{position:absolute;left:0;top:0;width:100%;height:100%;transform:scaleX(-1)}
-#dbg.nm video,#dbg.nm canvas{transform:none}
-#dbg pre{margin:6px 0 0;white-space:pre-wrap;font:11px/1.35 monospace}
+#lc-debug.on{opacity:1}
+#lc-debug .vw{position:relative;width:240px;height:180px;background:#000}
+#lc-debug video,#lc-debug canvas{position:absolute;left:0;top:0;width:100%;height:100%;transform:scaleX(-1)}
+#lc-debug.nm video,#lc-debug.nm canvas{transform:none}
+#lc-debug pre{margin:6px 0 0;white-space:pre-wrap;font:11px/1.35 monospace}
 html,body{height:100dvh;-webkit-text-size-adjust:100%;text-size-adjust:100%}
 .card{-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}
 input,button{-webkit-appearance:none;appearance:none;touch-action:manipulation}
@@ -90,16 +90,24 @@ input,button{-webkit-appearance:none;appearance:none;touch-action:manipulation}
  </form>
 </div>
 <div id="campill"></div>
-<div id="dbg"><div class="vw" id="dbgvw"><video id="vid" autoplay muted playsinline webkit-playsinline></video><canvas id="dbgcv" width="240" height="180"></canvas></div><pre id="dbgtxt"></pre></div>
+<div id="lc-debug"><div class="vw" id="lc-debug-view"><video id="lc-video" autoplay muted playsinline webkit-playsinline></video><canvas id="lc-debug-canvas" width="240" height="180"></canvas></div><pre id="lc-debug-text"></pre></div>
 <script>
+// MediaPipe's WASM glue calls a free (global) function named dbg(...). Browsers expose every element with an id as a window property
+// ("named access"), so a <div id="dbg"> made window.dbg an HTMLDivElement and the call failed with "dbg is not a function".
+// 1) No element of this page may use an id that equals a runtime global. 2) If the runtime relies on a global dbg, it gets a real function.
+const RUNTIME_GLOBALS=['dbg','err','out','abort','run','Module','assert','warnOnce','stackTrace'];
+const NAME_CLASH=RUNTIME_GLOBALS.filter(n=>{try{return window[n]&&window[n].nodeType===1}catch(e){return false}});
+if(NAME_CLASH.length)console.error('[Lucecita] Colisión de nombres DOM con el runtime de MediaPipe:',NAME_CLASH.join(', '));
+if(typeof window.dbg!=='function'&&!NAME_CLASH.includes('dbg'))window.dbg=function(){console.debug.apply(console,['[MediaPipe]'].concat([].slice.call(arguments)))};   // visible in the console, never silenced
 // ---------- Config ----------
 const CFG={confirmHits:5,graceMs:2500,presentMs:900,proxDist:.22,proxDelay:700,apartDelay:600,detectMs:100,minScore:.4,maxCount:8,groupTimeoutMs:60000,seqLinks:2500,seqTransform:11000,seqFinal:22000}; // seq*: ms after the group is complete
 // MediaPipe sources, tried in order. ./mediapipe (same origin, created by setup-mediapipe.sh) is the reliable one: CDNs can be blocked by the host's CSP/network.
 const MP_BASE='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
 const MODEL_URL='https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite';
-// Source order: ./mediapipe (self-hosted, see setup-mediapipe.sh) -> jsDelivr -> unpkg. The first one that works is used.
-const MP_SOURCES=[{name:'local',base:'./mediapipe',model:'./mediapipe/efficientdet_lite0.tflite'},
-  {name:'jsDelivr',base:MP_BASE,model:MODEL_URL},{name:'unpkg',base:'https://unpkg.com/@mediapipe/tasks-vision@0.10.14',model:MODEL_URL}];
+// Source order: jsDelivr -> unpkg -> ./mediapipe. ./mediapipe only exists after running setup-mediapipe.sh, so it is the LAST resort
+// (it used to be first and produced a 404 on every load when the folder was not deployed).
+const MP_SOURCES=[{name:'jsDelivr',base:MP_BASE,model:MODEL_URL},{name:'unpkg',base:'https://unpkg.com/@mediapipe/tasks-vision@0.10.14',model:MODEL_URL},
+  {name:'local',base:'./mediapipe',model:'./mediapipe/efficientdet_lite0.tflite'}];
 const LOW=(navigator.hardwareConcurrency||4)<=4||Math.min(screen.width,screen.height)<700; // weaker devices: fewer particles, lower pixel ratio
 const VOL={master:.9,music:.5,fx:.32}; // audio levels: edit here (or use [ ] and M while testing)
 const PAL=[
@@ -265,7 +273,7 @@ addEventListener('keydown',e=>{
   const t=e.target;if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'))return;
   if(e.key==='Escape'&&!live){closeReg();return}
   const k=e.key.toLowerCase();
-  if(k==='d'&&!e.repeat){$('dbg').classList.toggle('on');return}
+  if(k==='d'&&!e.repeat){$('lc-debug').classList.toggle('on');return}
   if(k==='['||k===']'||k==='m'){AU.vol(k);return}
   if(k==='c'&&!e.repeat){switchCamera();return}
   if(!live)return;
@@ -277,14 +285,14 @@ addEventListener('keydown',e=>{
   else if(k==='2'){e.preventDefault();if(session.length<2)simulate()}
   else if('345'.includes(k)&&k.length===1){e.preventDefault();setBoost(+k)}
 },true);
-if(/debug/.test(location.search))$('dbg').classList.add('on');
+if(/debug/.test(location.search))$('lc-debug').classList.add('on');
 
 // ---------- Camera (MediaPipe object detector, class "person", local processing) ----------
 const CAMTXT={init:'iniciando…',active:'activa',none:'no se detectó ninguna cámara',denied:'permiso denegado. Permite el acceso a la cámara en el navegador.',
   interrupted:'conexión interrumpida. Reintentando…',unsupported:'este navegador no es compatible.',model:'cargando modelo de detección…',error:'detección no disponible.'};
 const CAM={state:'',det:null,tracks:[],dets:[],nid:1,lastT:-1,err:'',stream:null,live:false,ok:false,mirror:true,asp:1.333,facing:'user',devId:null,curId:null,
   every:100,avg:0,stall:0,rt:0,loading:false,nextModel:0,looping:false,frames:0,infer:0,lib:'pendiente',mdl:'pendiente',wasm:'pendiente',csp:[],src:'',runErr:'',muteT:0,assignedOnce:0,selfTest:'',variant:'',backoff:15000,errN:0};
-const video=$('vid');video.setAttribute('playsinline','');video.muted=true;
+const video=$('lc-video');video.setAttribute('playsinline','');video.muted=true;
 if(/cam=(rear|back|trasera)/.test(location.search))CAM.facing='environment';
 function camState(st,detail){
   const prev=CAM.state;CAM.state=st;const txt='Cámara: '+CAMTXT[st]+(detail?' '+detail:'');
@@ -304,8 +312,8 @@ async function openStream(){
   tr.onended=()=>onLost();
   video.srcObject=st;await video.play();
   CAM.asp=(video.videoWidth/video.videoHeight)||1.333;CAM.live=true;CAM.ok=false;CAM.lastT=-1;CAM.stall=performance.now();
-  $('dbg').classList.toggle('nm',!CAM.mirror);$('dbgvw').style.height=Math.round(240/CAM.asp)+'px';
-  const cv2=$('dbgcv');cv2.width=240;cv2.height=Math.round(240/CAM.asp);
+  $('lc-debug').classList.toggle('nm',!CAM.mirror);$('lc-debug-view').style.height=Math.round(240/CAM.asp)+'px';
+  const cv2=$('lc-debug-canvas');cv2.width=240;cv2.height=Math.round(240/CAM.asp);
 }
 function onLost(){if(!CAM.live)return;CAM.live=false;CAM.ok=false;dropTracks();camState('interrupted');retry(3000)}
 function retry(ms){clearTimeout(CAM.rt);CAM.rt=setTimeout(connect,ms)}
@@ -485,16 +493,16 @@ function updateWorld(dt,now){
   if(!updateWorld.t||now-updateWorld.t>250){updateWorld.t=now;drawDebug()}
 }
 function drawDebug(){
-  pillShow();if(!$('dbg').classList.contains('on'))return;
-  const c=$('dbgcv').getContext('2d'),cw=c.canvas.width,ch=c.canvas.height;c.clearRect(0,0,cw,ch);c.strokeStyle='#F4D58D';c.lineWidth=2;
+  pillShow();if(!$('lc-debug').classList.contains('on'))return;
+  const c=$('lc-debug-canvas').getContext('2d'),cw=c.canvas.width,ch=c.canvas.height;c.clearRect(0,0,cw,ch);c.strokeStyle='#F4D58D';c.lineWidth=2;
   CAM.dets.forEach(d=>c.strokeRect((d.x-d.w/2)*cw,(d.y-d.h/2)*ch,d.w*cw,d.h*ch));
   const prox=[...links.values()].filter(l=>l.prox).map(l=>l.a.nombre+'↔'+l.b.nombre).join(', ')||'—';
   const ready=CAM.tracks.filter(t=>t.state==='ready').length,lights=session.filter(p=>p.vis>.5).length;
   const cam=CAM.live?'Lista':'Error/sin cámara: '+(CAMTXT[CAM.state]||'—');
   const vid=CAM.live?(CAM.frames>0?'Recibiendo fotogramas ('+(video.videoWidth||0)+'x'+(video.videoHeight||0)+', '+CAM.frames+')':'Sin fotogramas todavía'):'Error';
-  $('dbgtxt').textContent=
+  $('lc-debug-text').textContent=
    'Cámara: '+cam+'\nFlujo de vídeo: '+vid+'\nBiblioteca MediaPipe: '+CAM.lib+'\nWASM: '+CAM.wasm+'\nModelo: '+CAM.mdl+(CAM.src?' (fuente '+CAM.src+')':'')+
-   '\nAutoprueba de inferencia: '+(CAM.selfTest||'pendiente')+'\nDetección de cuerpos: '+(CAM.infer?'En ejecución ('+CAM.infer+' pasadas, '+Math.round(CAM.avg)+' ms)':CAM.runErr?'Error: '+CAM.runErr:'Sin pasadas aún')+
+   '\nColisión de nombres DOM: '+(NAME_CLASH.length?NAME_CLASH.join(', ')+' (¡conflicto!)':'ninguna')+'\nAutoprueba de inferencia: '+(CAM.selfTest||'pendiente')+'\nDetección de cuerpos: '+(CAM.infer?'En ejecución ('+CAM.infer+' pasadas, '+Math.round(CAM.avg)+' ms)':CAM.runErr?'Error: '+CAM.runErr:'Sin pasadas aún')+
    '\nCuerpos detectados ahora: '+CAM.dets.length+' (seguidos '+CAM.tracks.length+', sin registro '+ready+')'+
    '\nRegistros en espera: '+queue.length+' · Asignados: '+session.length+' · Luces: '+lights+
    (CAM.csp.length?'\nBloqueos CSP: '+CAM.csp.slice(0,3).join(' ; '):'')+(CAM.err?'\nError: '+CAM.err:'')+'\nCercanía: '+prox;
