@@ -57,9 +57,16 @@ button:focus-visible{outline:3px solid var(--cream);outline-offset:3px}
 #lc-debug{position:fixed;left:10px;top:10px;z-index:9;width:260px;padding:8px;border-radius:10px;background:rgba(10,6,20,.88);
  font:12px/1.4 var(--sans);color:var(--cream);opacity:0;pointer-events:none;border:1px solid rgba(217,174,88,.4)}
 #lc-debug.on{opacity:1}
-#lc-debug .vw{position:relative;width:240px;height:180px;background:#000}
-#lc-debug video,#lc-debug canvas{position:absolute;left:0;top:0;width:100%;height:100%;transform:scaleX(-1)}
-#lc-debug.nm video,#lc-debug.nm canvas{transform:none}
+/* Live camera preview: the SAME <video> element MediaPipe reads from (one getUserMedia stream). Hidden = opacity 0, never display:none,
+   so the video keeps decoding frames and detection is unaffected. Size only changes how it is shown, not what MediaPipe receives. */
+#lc-preview{position:fixed;right:12px;bottom:12px;z-index:8;width:200px;aspect-ratio:4/3;background:#000;border-radius:12px;overflow:hidden;
+ border:1px solid rgba(217,174,88,.5);box-shadow:0 0 24px rgba(0,0,0,.55);opacity:0;pointer-events:none;transition:opacity .4s,width .4s}
+#lc-preview.on{opacity:1;pointer-events:auto;cursor:pointer}
+#lc-preview.big{width:min(34vw,520px)}
+#lc-preview video,#lc-preview canvas{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain}
+#lc-preview.mir video,#lc-preview.mir canvas{transform:scaleX(-1)}
+@supports not (aspect-ratio:1){#lc-preview{height:150px}#lc-preview.big{height:300px}}
+@media (max-width:700px){#lc-preview{width:130px}#lc-preview.big{width:min(92vw,520px)}}
 #lc-debug pre{margin:6px 0 0;white-space:pre-wrap;font:11px/1.35 monospace}
 html,body{height:100dvh;-webkit-text-size-adjust:100%;text-size-adjust:100%}
 .card{-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}
@@ -90,7 +97,8 @@ input,button{-webkit-appearance:none;appearance:none;touch-action:manipulation}
  </form>
 </div>
 <div id="campill"></div>
-<div id="lc-debug"><div class="vw" id="lc-debug-view"><video id="lc-video" autoplay muted playsinline webkit-playsinline></video><canvas id="lc-debug-canvas" width="240" height="180"></canvas></div><pre id="lc-debug-text"></pre></div>
+<div id="lc-preview" aria-hidden="true"><video id="lc-video" autoplay muted playsinline webkit-playsinline></video><canvas id="lc-preview-boxes" width="320" height="240"></canvas></div>
+<div id="lc-debug"><pre id="lc-debug-text"></pre></div>
 <script>
 // MediaPipe's WASM glue calls a free (global) function named dbg(...). Browsers expose every element with an id as a window property
 // ("named access"), so a <div id="dbg"> made window.dbg an HTMLDivElement and the call failed with "dbg is not a function".
@@ -273,9 +281,14 @@ addEventListener('keydown',e=>{
   const t=e.target;if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'))return;
   if(e.key==='Escape'&&!live){closeReg();return}
   const k=e.key.toLowerCase();
-  if(k==='d'&&!e.repeat){$('lc-debug').classList.toggle('on');return}
+  if(k==='d'&&!e.repeat){$('lc-debug').classList.toggle('on');drawBoxes();return}
   if(k==='['||k===']'||k==='m'){AU.vol(k);return}
   if(k==='c'&&!e.repeat){switchCamera();return}
+  if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.repeat){
+    if(k==='p'){togglePreview();return}                 // show / hide the camera preview
+    if(k==='l'){togglePreview(true);return}             // larger / smaller (also shows it)
+    if(k==='x'){PV.raw=!PV.raw;applyPreview();return}   // preview mirrored (as the projection) <-> raw sensor image
+  }
   if(!live)return;
   if(e.key==='Backspace'){e.preventDefault();if(!e.repeat){boost>=3?setBoost(boost>3?boost-1:0):removeLast()}return}
   if(e.repeat||e.ctrlKey||e.metaKey||e.altKey)return;
@@ -293,6 +306,17 @@ const CAMTXT={init:'iniciando…',active:'activa',none:'no se detectó ninguna c
 const CAM={state:'',det:null,tracks:[],dets:[],nid:1,lastT:-1,err:'',stream:null,live:false,ok:false,mirror:true,asp:1.333,facing:'user',devId:null,curId:null,
   every:100,avg:0,stall:0,rt:0,loading:false,nextModel:0,looping:false,frames:0,infer:0,lib:'pendiente',mdl:'pendiente',wasm:'pendiente',csp:[],src:'',runErr:'',muteT:0,assignedOnce:0,selfTest:'',variant:'',backoff:15000,errN:0};
 const video=$('lc-video');video.setAttribute('playsinline','');video.muted=true;
+// Camera preview state. Starts hidden (exhibition mode). URL: ?preview shows it, ?preview=large shows it big.
+const PV={on:false,big:false,raw:false};
+if(/[?&]preview/.test(location.search)){PV.on=true;PV.big=/preview=(large|grande|big)/.test(location.search)}
+function applyPreview(){const pv=$('lc-preview');pv.classList.toggle('on',PV.on);pv.classList.toggle('big',PV.big);pv.classList.toggle('mir',CAM.mirror&&!PV.raw);drawBoxes()}
+function togglePreview(size){if(size){PV.big=!PV.big;PV.on=true}else PV.on=!PV.on;applyPreview()}
+$('lc-preview').onclick=()=>{PV.big=!PV.big;applyPreview()};   // tap/click the preview to enlarge or shrink it
+function drawBoxes(){ // detection boxes over the preview, only while the debug panel (D) is on; the preview stays a clean image otherwise
+  const c=$('lc-preview-boxes'),x=c.getContext('2d');x.clearRect(0,0,c.width,c.height);
+  if(!PV.on||!$('lc-debug').classList.contains('on'))return;
+  x.strokeStyle='#F4D58D';x.lineWidth=2;CAM.dets.forEach(d=>x.strokeRect((d.x-d.w/2)*c.width,(d.y-d.h/2)*c.height,d.w*c.width,d.h*c.height));
+}
 if(/cam=(rear|back|trasera)/.test(location.search))CAM.facing='environment';
 function camState(st,detail){
   const prev=CAM.state;CAM.state=st;const txt='Cámara: '+CAMTXT[st]+(detail?' '+detail:'');
@@ -312,8 +336,7 @@ async function openStream(){
   tr.onended=()=>onLost();
   video.srcObject=st;await video.play();
   CAM.asp=(video.videoWidth/video.videoHeight)||1.333;CAM.live=true;CAM.ok=false;CAM.lastT=-1;CAM.stall=performance.now();
-  $('lc-debug').classList.toggle('nm',!CAM.mirror);$('lc-debug-view').style.height=Math.round(240/CAM.asp)+'px';
-  const cv2=$('lc-debug-canvas');cv2.width=240;cv2.height=Math.round(240/CAM.asp);
+  $('lc-preview').style.aspectRatio=String(CAM.asp);const cv2=$('lc-preview-boxes');cv2.width=320;cv2.height=Math.round(320/CAM.asp);applyPreview();
 }
 function onLost(){if(!CAM.live)return;CAM.live=false;CAM.ok=false;dropTracks();camState('interrupted');retry(3000)}
 function retry(ms){clearTimeout(CAM.rt);CAM.rt=setTimeout(connect,ms)}
@@ -435,7 +458,7 @@ function detectLoop(){
       CAM.dets=r.detections.map(d=>{const b=d.boundingBox;return{x:(b.originX+b.width/2)/W0,y:(b.originY+b.height/2)/H0,w:b.width/W0,h:b.height/H0}});
       const dm=performance.now()-now;CAM.avg=CAM.avg?CAM.avg*.8+dm*.2:dm;CAM.every=Math.min(500,Math.max(CFG.detectMs,CAM.avg*1.5));
       CAM.errN=0;if(!CAM.ok){CAM.ok=true;camState('active')}                      // active only after a real inference succeeded
-      trackStep(CAM.dets,now);updateProx(now)}catch(e){CAM.err='detección: '+String(e&&e.message||e);CAM.runErr=CAM.err;console.error('[Lucecita] detección',e);
+      trackStep(CAM.dets,now);updateProx(now);drawBoxes()}catch(e){CAM.err='detección: '+String(e&&e.message||e);CAM.runErr=CAM.err;console.error('[Lucecita] detección',e);
       if(++CAM.errN>=5){CAM.errN=0;try{CAM.det.close()}catch(_){}CAM.det=null;CAM.ok=false;CAM.nextModel=0}}   // 5 failures in a row: rebuild the detector
   }
   if(!CAM.det&&CAM.live&&!CAM.loading&&now>CAM.nextModel)loadModel();
@@ -494,8 +517,6 @@ function updateWorld(dt,now){
 }
 function drawDebug(){
   pillShow();if(!$('lc-debug').classList.contains('on'))return;
-  const c=$('lc-debug-canvas').getContext('2d'),cw=c.canvas.width,ch=c.canvas.height;c.clearRect(0,0,cw,ch);c.strokeStyle='#F4D58D';c.lineWidth=2;
-  CAM.dets.forEach(d=>c.strokeRect((d.x-d.w/2)*cw,(d.y-d.h/2)*ch,d.w*cw,d.h*ch));
   const prox=[...links.values()].filter(l=>l.prox).map(l=>l.a.nombre+'↔'+l.b.nombre).join(', ')||'—';
   const ready=CAM.tracks.filter(t=>t.state==='ready').length,lights=session.filter(p=>p.vis>.5).length;
   const cam=CAM.live?'Lista':'Error/sin cámara: '+(CAMTXT[CAM.state]||'—');
