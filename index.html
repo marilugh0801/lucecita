@@ -94,7 +94,7 @@ input,button{-webkit-appearance:none;appearance:none;touch-action:manipulation}
 <script>
 // ---------- Config ----------
 const CFG={confirmHits:5,graceMs:2500,presentMs:900,proxDist:.22,proxDelay:700,apartDelay:600,detectMs:100,minScore:.4,maxCount:8,groupTimeoutMs:60000,seqLinks:2500,seqTransform:11000,seqFinal:22000}; // seq*: ms after the group is complete
-// MediaPipe sources. To work offline / self-host, copy the package and model into ./mediapipe/ and change these two lines.
+// MediaPipe sources, tried in order. ./mediapipe (same origin, created by setup-mediapipe.sh) is the reliable one: CDNs can be blocked by the host's CSP/network.
 const MP_BASE='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
 const MODEL_URL='https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite';
 // Source order: ./mediapipe (self-hosted, see setup-mediapipe.sh) -> jsDelivr -> unpkg. The first one that works is used.
@@ -283,7 +283,7 @@ if(/debug/.test(location.search))$('dbg').classList.add('on');
 const CAMTXT={init:'iniciando…',active:'activa',none:'no se detectó ninguna cámara',denied:'permiso denegado. Permite el acceso a la cámara en el navegador.',
   interrupted:'conexión interrumpida. Reintentando…',unsupported:'este navegador no es compatible.',model:'cargando modelo de detección…',error:'detección no disponible.'};
 const CAM={state:'',det:null,tracks:[],dets:[],nid:1,lastT:-1,err:'',stream:null,live:false,ok:false,mirror:true,asp:1.333,facing:'user',devId:null,curId:null,
-  every:100,avg:0,stall:0,rt:0,loading:false,nextModel:0,looping:false,frames:0,infer:0,lib:'pendiente',mdl:'pendiente',wasm:'pendiente',csp:[],src:'',runErr:'',muteT:0,assignedOnce:0};
+  every:100,avg:0,stall:0,rt:0,loading:false,nextModel:0,looping:false,frames:0,infer:0,lib:'pendiente',mdl:'pendiente',wasm:'pendiente',csp:[],src:'',runErr:'',muteT:0,assignedOnce:0,selfTest:'',variant:'',backoff:15000,errN:0};
 const video=$('vid');video.setAttribute('playsinline','');video.muted=true;
 if(/cam=(rear|back|trasera)/.test(location.search))CAM.facing='environment';
 function camState(st,detail){
@@ -321,39 +321,83 @@ async function connect(){
   try{await openStream()}catch(e){return camFail(e)}
   if(!CAM.det)loadModel();
 }
-async function probe(url){ // is the file reachable (network, CORS, CSP, 404)?
-  try{const r=await fetch(url,{method:'HEAD',cache:'no-store'});return r.ok?'ok':'HTTP '+r.status}
-  catch(e){return 'bloqueado o sin red ('+(e.message||e)+')'}
-}
+// ---------- MediaPipe loading ----------
+// Why this is more elaborate than "import + FilesetResolver": the .js files are loaded as <script>/<import> (script-src, no CORS),
+// but the .wasm is loaded by fetch() (connect-src + CORS + MIME rules + streaming compile). A host/CSP/blocker can allow the first
+// and refuse the second. So we download the .wasm ourselves (validating it), hand MediaPipe a same-origin blob: URL with the right
+// MIME type, retry with the no-SIMD build, and prove with a self-test that inference really runs before declaring "active".
 addEventListener('securitypolicyviolation',e=>{CAM.csp.push(e.violatedDirective+' → '+e.blockedURI);console.error('[Lucecita] CSP bloqueó',e.violatedDirective,e.blockedURI)});
+const dl={},blobs={};   // url -> bytes / blob URL, kept in memory so retries never download ~9 MB twice
+const dynImport=u=>import(u);
+const hex4=b=>Array.from(b.slice(0,4),x=>x.toString(16).padStart(2,'0')).join(' ');
+const cspHint=()=>CAM.csp.length?' CSP: '+CAM.csp[CAM.csp.length-1]+'.':'';
+async function download(url,kind){ // kind: 'wasm' | 'model'. Validates the content: a 404 page served with HTTP 200 is detected here.
+  if(dl[url])return dl[url];
+  let r;
+  try{r=await fetch(url)}
+  catch(e){throw new Error('el navegador rechazó la petición a '+url+' ('+(e&&e.message||e)+'). Causas: CSP connect-src, CORS, red o bloqueador de contenido.'+cspHint())}
+  if(!r.ok)throw new Error('HTTP '+r.status+' al pedir '+url);
+  const b=new Uint8Array(await r.arrayBuffer()),ct=r.headers.get('content-type')||'?';
+  if(kind==='wasm'&&!(b.length>1e6&&b[0]===0&&b[1]===0x61&&b[2]===0x73&&b[3]===0x6d))
+    throw new Error(url+' no es un WASM válido ('+b.length+' bytes, tipo '+ct+', primeros bytes '+hex4(b)+'). El servidor devolvió otra cosa (¿página 404/HTML?)');
+  if(kind==='model'&&(b.length<1e5||b[0]===0x3c))throw new Error(url+' no es un modelo válido ('+b.length+' bytes, tipo '+ct+')');
+  return dl[url]=b;
+}
+async function importBundle(url){
+  try{return await dynImport(url)}
+  catch(e1){ // some hosts serve .mjs with a wrong MIME type, which browsers refuse as a module: re-import it from a blob typed text/javascript
+    let r;try{r=await fetch(url)}catch(_){throw new Error('no se pudo cargar '+url+' ('+(e1&&e1.message||e1)+').'+cspHint())}
+    if(!r.ok)throw new Error('HTTP '+r.status+' al pedir '+url);
+    const txt=await r.text();if(/^\s*</.test(txt))throw new Error(url+' devolvió HTML en lugar de JavaScript');
+    return await dynImport(URL.createObjectURL(new Blob([txt],{type:'text/javascript'})));
+  }
+}
+function selfTest(det){ // an empty frame must run through the model and return 0 bodies without throwing
+  const c=document.createElement('canvas');c.width=320;c.height=240;const x=c.getContext('2d');x.fillStyle='#808080';x.fillRect(0,0,320,240);
+  const r=det.detectForVideo(c,performance.now());CAM.selfTest='superada (modelo ejecutado en WASM, '+r.detections.length+' cuerpos en imagen vacía)';
+}
+async function createDetector(v,src,buf){
+  const errs=[];
+  for(const vt of [{nosimd:false,blob:true},{nosimd:true,blob:true},{nosimd:false,blob:false}]){
+    const tag=(vt.nosimd?'sin SIMD':'SIMD')+(vt.blob?' + blob':' + ruta directa');let det=null;
+    try{
+      let fs=await v.FilesetResolver.forVisionTasks(src.base+'/wasm');
+      if(!fs||!fs.wasmBinaryPath)throw new Error('FilesetResolver devolvió un resultado inesperado');
+      if(vt.nosimd)fs={...fs,wasmLoaderPath:src.base+'/wasm/vision_wasm_nosimd_internal.js',wasmBinaryPath:src.base+'/wasm/vision_wasm_nosimd_internal.wasm'};
+      if(vt.blob){const path=fs.wasmBinaryPath,bytes=await download(path,'wasm');
+        fs={...fs,wasmBinaryPath:blobs[path]||(blobs[path]=URL.createObjectURL(new Blob([bytes],{type:'application/wasm'})))}}
+      CAM.wasm='inicializando ('+tag+')…';
+      det=await v.ObjectDetector.createFromOptions(fs,{baseOptions:{modelAssetBuffer:buf.slice(),delegate:'CPU'},   // CPU (WASM): works everywhere, no WebGL needed
+        canvas:document.createElement('canvas'),                                                                   // regular canvas: avoids OffscreenCanvas+WebGL problems in Safari
+        scoreThreshold:CFG.minScore,categoryAllowlist:['person'],runningMode:'VIDEO',maxResults:8});
+      selfTest(det);CAM.variant=tag;return det;
+    }catch(e){
+      if(det){try{det.close()}catch(_){}}
+      errs.push(tag+': '+String(e&&e.message||e));console.error('[Lucecita] variante '+tag+' falló',e);
+    }
+  }
+  throw new Error(errs.join(' || '));
+}
 async function loadModel(){
   if(CAM.loading)return;CAM.loading=true;camState('model');CAM.csp.length=0;const fails=[];
   for(const src of MP_SOURCES){
-    CAM.src=src.name;CAM.lib='pendiente';CAM.wasm='pendiente';CAM.mdl='pendiente';let step='wasm';
+    CAM.src=src.name;CAM.lib='pendiente';CAM.wasm='pendiente';CAM.mdl='pendiente';CAM.selfTest='';let step='lib';
     try{
-      CAM.wasm='comprobando acceso…';const pw=await probe(src.base+'/wasm/vision_wasm_internal.wasm');
-      if(pw!=='ok')throw new Error('archivo WASM no accesible: '+pw);
-      CAM.wasm='accesible';step='lib';CAM.lib='cargando…';
-      const v=await import(src.base+'/vision_bundle.mjs');CAM.lib='cargada';
-      step='model';CAM.mdl='descargando…';const r=await fetch(src.model);
-      if(!r.ok)throw new Error('modelo: HTTP '+r.status+' ('+src.model+')');
-      const buf=new Uint8Array(await r.arrayBuffer());
-      if(buf.length<100000)throw new Error('modelo inválido ('+buf.length+' bytes; ¿página de error en lugar del archivo?)');
-      CAM.mdl='descargado ('+Math.round(buf.length/1024)+' KB)';
-      step='init';CAM.wasm='inicializando…';
-      const fs=await v.FilesetResolver.forVisionTasks(src.base+'/wasm');
-      CAM.det=await v.ObjectDetector.createFromOptions(fs,{baseOptions:{modelAssetBuffer:buf},
-        scoreThreshold:CFG.minScore,categoryAllowlist:['person'],runningMode:'VIDEO',maxResults:8});   // CPU delegate: most compatible
-      CAM.wasm='inicializado';CAM.mdl='cargado';CAM.err='';console.info('[Lucecita] MediaPipe listo desde',src.name);
+      CAM.lib='cargando…';const v=await importBundle(src.base+'/vision_bundle.mjs');CAM.lib='cargada';
+      step='model';CAM.mdl='descargando…';const buf=await download(src.model,'model');CAM.mdl='descargado ('+Math.round(buf.length/1024)+' KB)';
+      step='wasm';CAM.wasm='descargando…';
+      CAM.det=await createDetector(v,src,buf);
+      CAM.wasm='inicializado ('+CAM.variant+')';CAM.mdl='cargado';CAM.err='';CAM.runErr='';CAM.backoff=15000;
+      console.info('[Lucecita] MediaPipe listo desde',src.name,'·',CAM.variant);
       camState('init','(detección lista, esperando fotogramas)');break;
     }catch(e){
       const m=String(e&&e.message||e);console.error('[Lucecita] fallo en '+src.name+' (paso '+step+')',e);
-      if(step==='wasm')CAM.wasm='error: '+m;else if(step==='lib')CAM.lib='error: '+m;else if(step==='model')CAM.mdl='error: '+m;
-      else{CAM.wasm='error al inicializar: '+m;CAM.mdl='descargado, no se pudo inicializar'}
+      if(step==='lib')CAM.lib='error: '+m;else if(step==='model')CAM.mdl='error: '+m;else CAM.wasm='error: '+m;
       fails.push(src.name+' ['+step+']: '+m);
     }
   }
-  if(!CAM.det){CAM.err=fails.join(' | ');camState('error','(paso: '+(fails.length?fails[fails.length-1].split('[')[1].split(']')[0]:'?')+')');CAM.nextModel=performance.now()+15000}
+  if(!CAM.det){CAM.err=fails.join(' | ');camState('error','(paso: '+(fails.length?fails[fails.length-1].split('[')[1].split(']')[0]:'?')+')');
+    CAM.nextModel=performance.now()+CAM.backoff;CAM.backoff=Math.min(120000,CAM.backoff*2)}   // retry with growing delay
   CAM.loading=false;
 }
 function startCamera(){
@@ -382,8 +426,9 @@ function detectLoop(){
     try{const r=CAM.det.detectForVideo(video,now),W0=video.videoWidth,H0=video.videoHeight;CAM.infer++;
       CAM.dets=r.detections.map(d=>{const b=d.boundingBox;return{x:(b.originX+b.width/2)/W0,y:(b.originY+b.height/2)/H0,w:b.width/W0,h:b.height/H0}});
       const dm=performance.now()-now;CAM.avg=CAM.avg?CAM.avg*.8+dm*.2:dm;CAM.every=Math.min(500,Math.max(CFG.detectMs,CAM.avg*1.5));
-      if(!CAM.ok){CAM.ok=true;camState('active')}                      // active only after a real inference succeeded
-      trackStep(CAM.dets,now);updateProx(now)}catch(e){CAM.err='detección: '+String(e&&e.message||e);CAM.runErr=CAM.err;console.error('[Lucecita] detección',e)}
+      CAM.errN=0;if(!CAM.ok){CAM.ok=true;camState('active')}                      // active only after a real inference succeeded
+      trackStep(CAM.dets,now);updateProx(now)}catch(e){CAM.err='detección: '+String(e&&e.message||e);CAM.runErr=CAM.err;console.error('[Lucecita] detección',e);
+      if(++CAM.errN>=5){CAM.errN=0;try{CAM.det.close()}catch(_){}CAM.det=null;CAM.ok=false;CAM.nextModel=0}}   // 5 failures in a row: rebuild the detector
   }
   if(!CAM.det&&CAM.live&&!CAM.loading&&now>CAM.nextModel)loadModel();
   setTimeout(detectLoop,CAM.every);
@@ -449,7 +494,7 @@ function drawDebug(){
   const vid=CAM.live?(CAM.frames>0?'Recibiendo fotogramas ('+(video.videoWidth||0)+'x'+(video.videoHeight||0)+', '+CAM.frames+')':'Sin fotogramas todavía'):'Error';
   $('dbgtxt').textContent=
    'Cámara: '+cam+'\nFlujo de vídeo: '+vid+'\nBiblioteca MediaPipe: '+CAM.lib+'\nWASM: '+CAM.wasm+'\nModelo: '+CAM.mdl+(CAM.src?' (fuente '+CAM.src+')':'')+
-   '\nDetección de cuerpos: '+(CAM.infer?'En ejecución ('+CAM.infer+' pasadas, '+Math.round(CAM.avg)+' ms)':CAM.runErr?'Error: '+CAM.runErr:'Sin pasadas aún')+
+   '\nAutoprueba de inferencia: '+(CAM.selfTest||'pendiente')+'\nDetección de cuerpos: '+(CAM.infer?'En ejecución ('+CAM.infer+' pasadas, '+Math.round(CAM.avg)+' ms)':CAM.runErr?'Error: '+CAM.runErr:'Sin pasadas aún')+
    '\nCuerpos detectados ahora: '+CAM.dets.length+' (seguidos '+CAM.tracks.length+', sin registro '+ready+')'+
    '\nRegistros en espera: '+queue.length+' · Asignados: '+session.length+' · Luces: '+lights+
    (CAM.csp.length?'\nBloqueos CSP: '+CAM.csp.slice(0,3).join(' ; '):'')+(CAM.err?'\nError: '+CAM.err:'')+'\nCercanía: '+prox;
